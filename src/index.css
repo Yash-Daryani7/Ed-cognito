@@ -1,0 +1,81 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-ink-950: #070812;
+  --color-ink-900: #0f1220;
+  --color-ink-800: #171b2d;
+  --color-mint-400: #6ef6c8;
+  --color-cyan-400: #4fd8ff;
+  --color-coral-400: #ff8b7b;
+  --color-gold-300: #ffd670;
+  --color-violet-300: #b689ff;
+  --color-violet-400: #8b5cf6;
+  --color-violet-500: #6d28d9;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  min-width: 320px;
+  margin: 0;
+  background:
+    radial-gradient(circle at top left, rgba(139, 92, 246, 0.24), transparent 28%),
+    radial-gradient(circle at top right, rgba(79, 216, 255, 0.12), transparent 24%),
+    radial-gradient(circle at bottom right, rgba(182, 137, 255, 0.16), transparent 22%),
+    linear-gradient(180deg, #070812 0%, #0b0e1a 40%, #05060d 100%);
+  color: #e2e8f0;
+  font-family: var(--font-sans);
+}
+
+#root {
+  min-height: 100vh;
+}
+
+::selection {
+  background: rgba(110, 246, 200, 0.3);
+  color: white;
+}
+
+.glass-panel {
+  @apply border border-white/10 bg-white/[0.045] shadow-[0_28px_80px_rgba(0,0,0,0.45)] backdrop-blur-2xl;
+}
+
+.grid-sheen {
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+.text-gradient {
+  background: linear-gradient(135deg, #f8fafc 0%, #c4b5fd 35%, #8b5cf6 68%, #67e8f9 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.violet-ring {
+  box-shadow:
+    0 0 0 1px rgba(182, 137, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 24px 60px rgba(109, 40, 217, 0.18);
+}
+
+.soft-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(110, 246, 200, 0.45) transparent;
+}
+
+.soft-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.soft-scrollbar::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(110, 246, 200, 0.3);
+}
