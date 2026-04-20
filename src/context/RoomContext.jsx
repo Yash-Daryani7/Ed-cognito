@@ -48,13 +48,26 @@ function readStoredRoomSecret(roomId) {
   return window.localStorage.getItem(`edcognito:room-secret:${roomId}`) || ''
 }
 
+function isPresenceFresh(entry, maxAgeMs = 90000) {
+  if (!entry?.updatedAt) {
+    return true
+  }
+
+  const timestamp = Date.parse(entry.updatedAt)
+  if (Number.isNaN(timestamp)) {
+    return true
+  }
+
+  return Date.now() - timestamp <= maxAgeMs
+}
+
 export function RoomProvider({ roomId, children }) {
   const { user } = useAuth()
   const [roomSecret, setRoomSecret] = useState(() => readStoredRoomSecret(roomId))
   const [room, setRoom] = useState(null)
   const [roomLoaded, setRoomLoaded] = useState(false)
   const [rawMessages, setRawMessages] = useState([])
-  const [presence, setPresence] = useState([])
+  const [presenceEntries, setPresenceEntries] = useState([])
   const [actionError, setActionError] = useState('')
   const [inviteLink, setInviteLink] = useState(() => readStoredInviteLink(roomId))
   const [cameraStream, setCameraStream] = useState(null)
@@ -65,14 +78,38 @@ export function RoomProvider({ roomId, children }) {
   const microphoneStreamRef = useRef(null)
   const screenStreamRef = useRef(null)
   const peerConnectionsRef = useRef(new Map())
+  const lastOfferAtRef = useRef(new Map())
+  const negotiationStateRef = useRef(new Map())
   const processedSignalsRef = useRef(new Set())
   const pendingIceCandidatesRef = useRef(new Map())
   const { encrypt, decrypt, ready: canDecrypt } = useCrypto(roomSecret, roomId)
 
-  const upsertRemoteStream = useCallback((userId, stream) => {
+  const upsertRemoteStream = useCallback((userId, stream, fallbackTrack = null) => {
     setRemoteStreams((currentStreams) => {
       const nextStreams = currentStreams.filter((entry) => entry.userId !== userId)
-      nextStreams.push({ userId, stream })
+      const existingEntry = currentStreams.find((entry) => entry.userId === userId)
+      const mergedStream = new MediaStream(existingEntry?.stream?.getTracks?.() || [])
+      const incomingTracks = stream?.getTracks?.() || (fallbackTrack ? [fallbackTrack] : [])
+
+      incomingTracks.forEach((track) => {
+        if (!track) {
+          return
+        }
+
+        const duplicateTrack = mergedStream.getTracks().find((existingTrack) => existingTrack.id === track.id)
+        if (duplicateTrack) {
+          return
+        }
+
+        const existingKindTrack = mergedStream.getTracks().find((existingTrack) => existingTrack.kind === track.kind)
+        if (existingKindTrack) {
+          mergedStream.removeTrack(existingKindTrack)
+        }
+
+        mergedStream.addTrack(track)
+      })
+
+      nextStreams.push({ userId, stream: mergedStream })
       return nextStreams
     })
   }, [])
@@ -120,34 +157,20 @@ export function RoomProvider({ roomId, children }) {
       peerConnection.getSenders().find((sender) => sender.track?.kind === 'audio') ||
       null
 
-    if (outgoingVideoTrack) {
-      if (videoSender) {
-        if (videoSender.track?.id !== outgoingVideoTrack.id) {
-          videoSender.replaceTrack(outgoingVideoTrack)
-        }
-      } else {
-        peerConnection._edcognitoSenders.video = peerConnection.addTrack(
-          outgoingVideoTrack,
-          new MediaStream([outgoingVideoTrack]),
-        )
+    if (videoSender) {
+      if (videoSender.track?.id !== outgoingVideoTrack?.id) {
+        videoSender.replaceTrack(outgoingVideoTrack || null).catch((error) => {
+          console.error('video replaceTrack error:', error)
+        })
       }
-    } else if (videoSender && videoSender.track) {
-      videoSender.replaceTrack(null)
     }
 
-    if (outgoingAudioTrack) {
-      if (audioSender) {
-        if (audioSender.track?.id !== outgoingAudioTrack.id) {
-          audioSender.replaceTrack(outgoingAudioTrack)
-        }
-      } else {
-        peerConnection._edcognitoSenders.audio = peerConnection.addTrack(
-          outgoingAudioTrack,
-          new MediaStream([outgoingAudioTrack]),
-        )
+    if (audioSender) {
+      if (audioSender.track?.id !== outgoingAudioTrack?.id) {
+        audioSender.replaceTrack(outgoingAudioTrack || null).catch((error) => {
+          console.error('audio replaceTrack error:', error)
+        })
       }
-    } else if (audioSender && audioSender.track) {
-      audioSender.replaceTrack(null)
     }
   }, [])
 
@@ -169,6 +192,48 @@ export function RoomProvider({ roomId, children }) {
     }
   }, [])
 
+  const createAndSendOffer = useCallback(
+    async (remoteUserId, peerConnection, options = {}) => {
+      if (!roomId || !user?.uid || !remoteUserId || !peerConnection) {
+        return
+      }
+
+      if (peerConnection.signalingState !== 'stable') {
+        return
+      }
+
+      const now = Date.now()
+      const throttleMs = options.force ? 0 : 2000
+      const lastOfferAt = lastOfferAtRef.current.get(remoteUserId) || 0
+      if (now - lastOfferAt < throttleMs) {
+        return
+      }
+
+      lastOfferAtRef.current.set(remoteUserId, now)
+
+      try {
+        const negotiationState = negotiationStateRef.current.get(remoteUserId)
+        if (negotiationState) {
+          negotiationState.makingOffer = true
+        }
+
+        const offer = await peerConnection.createOffer({
+          iceRestart: Boolean(options.iceRestart),
+        })
+        await peerConnection.setLocalDescription(offer)
+        await sendCallSignal(roomId, user.uid, remoteUserId, 'offer', offer)
+      } catch (error) {
+        console.error('createAndSendOffer error:', error)
+      } finally {
+        const negotiationState = negotiationStateRef.current.get(remoteUserId)
+        if (negotiationState) {
+          negotiationState.makingOffer = false
+        }
+      }
+    },
+    [roomId, user?.uid],
+  )
+
   const createPeerConnection = useCallback(
     (remoteUserId) => {
       const existingConnection = peerConnectionsRef.current.get(remoteUserId)
@@ -180,7 +245,29 @@ export function RoomProvider({ roomId, children }) {
         iceServers: [
           { urls: 'stun:stun.l.google.com:19302' },
           { urls: 'stun:stun1.l.google.com:19302' },
+          {
+            urls: 'turn:openrelay.metered.ca:80',
+            username: 'openrelayproject',
+            credential: 'openrelayproject',
+          },
+          {
+            urls: 'turn:openrelay.metered.ca:443',
+            username: 'openrelayproject',
+            credential: 'openrelayproject',
+          },
+          {
+            urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+            username: 'openrelayproject',
+            credential: 'openrelayproject',
+          },
         ],
+      })
+
+      negotiationStateRef.current.set(remoteUserId, {
+        makingOffer: false,
+        ignoreOffer: false,
+        // "polite" peer accepts collisions; pick a stable ordering by uid string
+        isPolite: Boolean(user?.uid && user.uid < remoteUserId),
       })
 
       peerConnection.onicecandidate = (event) => {
@@ -198,30 +285,46 @@ export function RoomProvider({ roomId, children }) {
       peerConnection.ontrack = (event) => {
         const [firstStream] = event.streams
         if (firstStream) {
-          upsertRemoteStream(remoteUserId, firstStream)
+          upsertRemoteStream(remoteUserId, firstStream, event.track)
           return
         }
 
-        const fallbackStream = new MediaStream([event.track])
-        upsertRemoteStream(remoteUserId, fallbackStream)
+        upsertRemoteStream(remoteUserId, null, event.track)
       }
 
       peerConnection.onconnectionstatechange = () => {
         if (
           peerConnection.connectionState === 'failed' ||
-          peerConnection.connectionState === 'closed' ||
-          peerConnection.connectionState === 'disconnected'
+          peerConnection.connectionState === 'closed'
         ) {
           peerConnectionsRef.current.delete(remoteUserId)
           removeRemoteStream(remoteUserId)
         }
       }
 
+      peerConnection.oniceconnectionstatechange = () => {
+        if (
+          peerConnection.iceConnectionState === 'failed' ||
+          peerConnection.iceConnectionState === 'disconnected'
+        ) {
+          createAndSendOffer(remoteUserId, peerConnection, { force: true, iceRestart: true })
+        }
+      }
+
+      peerConnection.onnegotiationneeded = () => {
+        createAndSendOffer(remoteUserId, peerConnection).catch(() => {})
+      }
+
+      const videoTransceiver = peerConnection.addTransceiver('video', { direction: 'sendrecv' })
+      const audioTransceiver = peerConnection.addTransceiver('audio', { direction: 'sendrecv' })
+      peerConnection._edcognitoSenders.video = videoTransceiver.sender
+      peerConnection._edcognitoSenders.audio = audioTransceiver.sender
+
       peerConnectionsRef.current.set(remoteUserId, peerConnection)
       syncPeerConnectionTracks(peerConnection)
       return peerConnection
     },
-    [removeRemoteStream, roomId, syncPeerConnectionTracks, upsertRemoteStream, user?.uid],
+    [createAndSendOffer, removeRemoteStream, roomId, syncPeerConnectionTracks, upsertRemoteStream, user?.uid],
   )
 
   useEffect(() => {
@@ -240,7 +343,7 @@ export function RoomProvider({ roomId, children }) {
       setRoomLoaded(true)
     })
     const unsubscribeMessages = subscribeToMessages(roomId, setRawMessages)
-    const unsubscribePresence = subscribeToPresence(roomId, setPresence)
+    const unsubscribePresence = subscribeToPresence(roomId, setPresenceEntries)
 
     syncPresenceState('active').catch((error) => {
       setActionError(error.message)
@@ -315,10 +418,39 @@ export function RoomProvider({ roomId, children }) {
   }, [])
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !roomId || !user?.uid) {
+      return undefined
+    }
+
+    const handleExit = () => {
+      const mediaState = {
+        isCameraOn: Boolean(cameraStreamRef.current),
+        isMicrophoneOn: Boolean(microphoneStreamRef.current),
+        isScreenSharing: Boolean(screenStreamRef.current),
+      }
+
+      updatePresence(roomId, user, 'inactive', mediaState).catch(() => {})
+      clearPresence(roomId, user.uid).catch(() => {})
+    }
+
+    window.addEventListener('pagehide', handleExit)
+    window.addEventListener('beforeunload', handleExit)
+
+    return () => {
+      window.removeEventListener('pagehide', handleExit)
+      window.removeEventListener('beforeunload', handleExit)
+    }
+  }, [roomId, user])
+
+  useEffect(() => {
     peerConnectionsRef.current.forEach((peerConnection) => {
       syncPeerConnectionTracks(peerConnection)
     })
   }, [cameraStream, microphoneStream, screenStream, syncPeerConnectionTracks])
+
+  const presence = useMemo(() => {
+    return presenceEntries.filter((entry) => entry.status === 'active' && isPresenceFresh(entry))
+  }, [presenceEntries])
 
   useEffect(() => {
     if (!roomId || !user?.uid) {
@@ -335,9 +467,23 @@ export function RoomProvider({ roomId, children }) {
 
         try {
           const peerConnection = createPeerConnection(signal.fromId)
+          const negotiationState = negotiationStateRef.current.get(signal.fromId)
 
           if (signal.type === 'offer') {
-            await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.payload))
+            const offerDescription = new RTCSessionDescription(signal.payload)
+            const offerCollision =
+              (negotiationState?.makingOffer && offerDescription.type === 'offer') ||
+              peerConnection.signalingState !== 'stable'
+
+            if (negotiationState) {
+              negotiationState.ignoreOffer = !negotiationState.isPolite && offerCollision
+            }
+
+            if (negotiationState?.ignoreOffer) {
+              return
+            }
+
+            await peerConnection.setRemoteDescription(offerDescription)
             syncPeerConnectionTracks(peerConnection)
             const answer = await peerConnection.createAnswer()
             await peerConnection.setLocalDescription(answer)
@@ -387,15 +533,13 @@ export function RoomProvider({ roomId, children }) {
 
       const peerConnection = createPeerConnection(member.userId)
 
-      if (peerConnection.signalingState !== 'stable' || peerConnection.currentRemoteDescription) {
+      if (peerConnection.signalingState !== 'stable') {
         return
       }
 
       try {
         syncPeerConnectionTracks(peerConnection)
-        const offer = await peerConnection.createOffer()
-        await peerConnection.setLocalDescription(offer)
-        await sendCallSignal(roomId, user.uid, member.userId, 'offer', offer)
+        await createAndSendOffer(member.userId, peerConnection, { force: true })
       } catch (error) {
         console.error('offer creation error:', error)
       }
@@ -411,7 +555,7 @@ export function RoomProvider({ roomId, children }) {
       peerConnectionsRef.current.delete(remoteUserId)
       removeRemoteStream(remoteUserId)
     })
-  }, [createPeerConnection, presence, removeRemoteStream, roomId, syncPeerConnectionTracks, user?.uid])
+  }, [createAndSendOffer, createPeerConnection, presence, removeRemoteStream, roomId, syncPeerConnectionTracks, user?.uid])
 
   const messages = useMemo(() => {
     return rawMessages.map((message) => {

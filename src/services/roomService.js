@@ -169,16 +169,16 @@ export async function sendEncryptedMessage(roomId, message) {
 }
 
 export function subscribeToIncomingSignals(roomId, userId, callback) {
-  const q = query(
-    collection(db, 'call_signals'),
-    where('room_id', '==', roomId),
-    where('to_id', '==', userId),
-  )
+  const q = query(collection(db, 'call_signals'), where('room_id', '==', roomId))
 
   const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      callback(snapshot.docs.map((d) => mapCallSignal(d.id, d.data())))
+      const incoming = snapshot.docs
+        .map((d) => mapCallSignal(d.id, d.data()))
+        .filter((signal) => signal.toId === userId)
+
+      callback(incoming)
     },
     (error) => {
       console.error('subscribeToIncomingSignals error:', error)
